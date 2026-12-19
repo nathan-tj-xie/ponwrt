@@ -1,0 +1,244 @@
+name: Build FiberHome HG5585F CT (PassWall2)
+
+on:
+  schedule:
+    # 每天北京时间 04:00 (UTC 20:00) 检查上游 pbs05/ponwrt 是否有更新
+    - cron: '0 20 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '即使上游无新提交也强制构建'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-hg5585f-ct
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check upstream ponwrt updates
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      upstream_sha: ${{ steps.check.outputs.upstream_sha }}
+      short_sha: ${{ steps.check.outputs.short_sha }}
+      prev_sha: ${{ steps.check.outputs.prev_sha }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+
+    steps:
+      - name: Compare upstream master with latest release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          upstream_sha="$(git ls-remote https://github.com/pbs05/ponwrt.git refs/heads/master | awk '{print $1}')"
+          if [ -z "$upstream_sha" ]; then
+            echo "Failed to fetch upstream master SHA" >&2
+            exit 1
+          fi
+          short_sha="${upstream_sha:0:7}"
+
+          # 查找最近一次以 hg5585f-ct- 开头的 release 及其对应的上游 SHA
+          latest_tag="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 20 --json tagName --jq '[.[] | select(.tagName | startswith("hg5585f-ct-"))][0].tagName // ""')"
+          prev_sha=""
+          if [ -n "$latest_tag" ]; then
+            prev_sha="$(echo "$latest_tag" | sed -E 's/^hg5585f-ct-([0-9a-f]{7}).*/\1/')"
+          fi
+
+          force="${{ inputs.force || 'false' }}"
+          should_build="false"
+          release_tag="hg5585f-ct-${short_sha}"
+
+          if [ "$prev_sha" != "$short_sha" ]; then
+            should_build="true"
+            echo "Upstream updated: ${prev_sha:-none} -> ${short_sha}"
+          elif [ "$force" = "true" ]; then
+            should_build="true"
+            release_tag="hg5585f-ct-${short_sha}-$(date -u +%Y%m%d%H%M)"
+            echo "Force build requested for ${short_sha}, tag=${release_tag}"
+          else
+            echo "Upstream ${short_sha} already built (${latest_tag}), skipping."
+          fi
+
+          {
+            echo "should_build=${should_build}"
+            echo "upstream_sha=${upstream_sha}"
+            echo "short_sha=${short_sha}"
+            echo "prev_sha=${prev_sha}"
+            echo "release_tag=${release_tag}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build HG5585F CT (${{ needs.check.outputs.short_sha }})
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout upstream pbs05/ponwrt
+        uses: actions/checkout@v4
+        with:
+          repository: pbs05/ponwrt
+          ref: ${{ needs.check.outputs.upstream_sha }}
+          fetch-depth: 0
+
+      - name: Free build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+
+      - name: Add PassWall2 feeds
+        run: |
+          cat >> feeds.conf.default <<'EOF'
+          src-git passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git
+          src-git passwall2 https://github.com/Openwrt-Passwall/openwrt-passwall2.git
+          EOF
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: ponwrt-hg5585f-dl-${{ hashFiles('feeds.conf.default', 'configs/an7581.config', 'configs/release.config') }}
+          restore-keys: |
+            ponwrt-hg5585f-dl-
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          ./scripts/feeds install -a -f -p passwall_packages
+          ./scripts/feeds install -a -f -p passwall2
+
+      - name: Configure FiberHome HG5585F CT with PassWall2
+        run: |
+          cat > .config.hg5585f <<'EOF'
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+
+          # 仅编译单机型 FiberHome HG5585F CT
+          # CONFIG_TARGET_MULTI_PROFILE is not set
+          # CONFIG_TARGET_PER_DEVICE_ROOTFS is not set
+          CONFIG_TARGET_airoha_an7581_DEVICE_fiberhome_hg5585f-ct=y
+
+          # 内置用户后装的 PassWall2 + Sing-Box 套件（仅保留 nftables 透明代理与 SingBox 核心）
+          CONFIG_PACKAGE_luci-app-passwall2=y
+          CONFIG_PACKAGE_luci-i18n-passwall2-zh-cn=y
+          CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_SingBox=y
+          # CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_Xray is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_All is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_Iptables_Transparent_Proxy is not set
+          CONFIG_PACKAGE_luci-app-passwall2_Nftables_Transparent_Proxy=y
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Haproxy is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Client is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Server is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Client is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Server is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Simple_Obfs is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_V2ray_Plugin is not set
+          CONFIG_PACKAGE_sing-box=y
+          CONFIG_PACKAGE_chinadns-ng=y
+          CONFIG_PACKAGE_geoview=y
+          CONFIG_PACKAGE_v2ray-geoip=y
+          CONFIG_PACKAGE_v2ray-geosite=y
+          EOF
+
+          ./scripts/kconfig.pl + + \
+            configs/an7581.config \
+            configs/release.config \
+            .config.hg5585f > .config
+          make defconfig
+
+          echo "=== Verify target & PassWall2 config ==="
+          grep -E '^(CONFIG_TARGET_airoha_an7581_DEVICE_fiberhome_hg5585f-ct|CONFIG_TARGET_MULTI_PROFILE|CONFIG_PACKAGE_luci-app-passwall2|CONFIG_PACKAGE_luci-i18n-passwall2-zh-cn|CONFIG_PACKAGE_sing-box|CONFIG_PACKAGE_chinadns-ng|CONFIG_PACKAGE_geoview|CONFIG_PACKAGE_v2ray-geo|CONFIG_PACKAGE_xray-core|CONFIG_PACKAGE_shadowsocks-rust)=' .config || true
+
+      - name: Cache compiler output
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ponwrt-hg5585f-ccache-${{ needs.check.outputs.short_sha }}-${{ github.run_id }}
+          restore-keys: |
+            ponwrt-hg5585f-ccache-
+
+      - name: Download sources
+        run: make download -j"$(nproc)"
+
+      - name: Build firmware
+        run: make -j"$(nproc)" || make -j1 V=s
+
+      - name: Collect release artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          itb="$(find bin/targets/airoha/an7581 -maxdepth 1 -type f -name '*fiberhome_hg5585f-ct*squashfs-sysupgrade.itb' | head -n 1)"
+          if [ -z "$itb" ]; then
+            echo "Sysupgrade ITB image not found!" >&2
+            ls -la bin/targets/airoha/an7581
+            exit 1
+          fi
+          cp -v "$itb" release/
+          (cd release && sha256sum *.itb > sha256sums.txt)
+          ls -lh release/
+
+      - name: Generate release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ needs.check.outputs.upstream_sha }}
+          SHORT_SHA: ${{ needs.check.outputs.short_sha }}
+          PREV_SHA: ${{ needs.check.outputs.prev_sha }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## PonWrt for FiberHome HG5585F CT (内置 PassWall2)"
+            echo ""
+            echo "- **上游仓库**：\`pbs05/ponwrt\` @ [\`${SHORT_SHA}\`](https://github.com/pbs05/ponwrt/commit/${UPSTREAM_SHA})"
+            echo "- **目标机型**：\`fiberhome,hg5585f-ct\` (\`airoha/an7581\`)"
+            echo "- **额外内置软件包**：\`luci-app-passwall2\`、\`luci-i18n-passwall2-zh-cn\`、\`sing-box\`、\`chinadns-ng\`、\`geoview\`、\`v2ray-geoip\`、\`v2ray-geosite\`"
+            echo ""
+            echo "### 保留配置升级方式"
+            echo "在 LuCI \`系统 -> 备份与升级 -> 刷写新的固件\` 上传本 Release 中的 \`.itb\` 文件，勾选 **保留配置** 即可；由于 PassWall2 套件已内置，升级重启后无需再手动 \`apk add\`。"
+            echo ""
+            echo "### 上游变更记录"
+            if [ -n "$PREV_SHA" ] && [ "$PREV_SHA" != "$SHORT_SHA" ]; then
+              git log --oneline "${PREV_SHA}..${UPSTREAM_SHA}" | sed 's/^/- /' || true
+            else
+              git log -n 10 --oneline "${UPSTREAM_SHA}" | sed 's/^/- /'
+            fi
+          } > release/notes.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+          SHORT_SHA: ${{ needs.check.outputs.short_sha }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            release/*.itb \
+            release/sha256sums.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --target master \
+            --title "HG5585F CT (${SHORT_SHA}) + PassWall2" \
+            --notes-file release/notes.md
