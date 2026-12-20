@@ -135,14 +135,29 @@ jobs:
 
       - name: Configure FiberHome HG5585F CT with PassWall2
         run: |
+          set -euo pipefail
+
+          # 保留上游的 MULTI_PROFILE + PER_DEVICE_ROOTFS 机制（否则 configs/an7581.config 里
+          # 为 =m 的机型专属驱动如 kmod-airoha-paged-bosa / kmod-phy-maxlinear / kmod-mt7915e 等
+          # 不会被装入最终 rootfs），仅取消勾选除 fiberhome_hg5585f-ct 外的其它目标设备。
+          awk '
+            /^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_fiberhome_hg5585f-ct=y$/ { print; next }
+            /^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y$/ {
+              sub(/=y$/, "")
+              print "# " $0 " is not set"
+              next
+            }
+            { print }
+          ' configs/an7581.config > .config.an7581.single
+
           cat > .config.hg5585f <<'EOF'
           CONFIG_DEVEL=y
           CONFIG_CCACHE=y
 
-          # 仅编译单机型 FiberHome HG5585F CT
-          # CONFIG_TARGET_MULTI_PROFILE is not set
-          # CONFIG_TARGET_PER_DEVICE_ROOTFS is not set
-          CONFIG_TARGET_airoha_an7581_DEVICE_fiberhome_hg5585f-ct=y
+          # 保留上游 per-device rootfs 机制，仅编译单机型 FiberHome HG5585F CT
+          CONFIG_TARGET_MULTI_PROFILE=y
+          CONFIG_TARGET_PER_DEVICE_ROOTFS=y
+          CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_fiberhome_hg5585f-ct=y
 
           # 内置用户后装的 PassWall2 + Sing-Box 套件（仅保留 nftables 透明代理与 SingBox 核心）
           CONFIG_PACKAGE_luci-app-passwall2=y
@@ -167,13 +182,14 @@ jobs:
           EOF
 
           ./scripts/kconfig.pl + + \
-            configs/an7581.config \
+            .config.an7581.single \
             configs/release.config \
             .config.hg5585f > .config
           make defconfig
 
-          echo "=== Verify target & PassWall2 config ==="
-          grep -E '^(CONFIG_TARGET_airoha_an7581_DEVICE_fiberhome_hg5585f-ct|CONFIG_TARGET_MULTI_PROFILE|CONFIG_PACKAGE_luci-app-passwall2|CONFIG_PACKAGE_luci-i18n-passwall2-zh-cn|CONFIG_PACKAGE_sing-box|CONFIG_PACKAGE_chinadns-ng|CONFIG_PACKAGE_geoview|CONFIG_PACKAGE_v2ray-geo|CONFIG_PACKAGE_xray-core|CONFIG_PACKAGE_shadowsocks-rust)=' .config || true
+          echo "=== Verify target, device drivers & PassWall2 config ==="
+          grep -E '^CONFIG_TARGET_(MULTI_PROFILE|PER_DEVICE_ROOTFS|DEVICE_airoha_an7581_DEVICE_.*)=y$' .config || true
+          grep -E '^CONFIG_PACKAGE_(kmod-airoha-paged-bosa|kmod-airoha-xpon|kmod-phy-maxlinear|kmod-mt7915e|kmod-mt7916-firmware|wpad-openssl|fitblk|luci-app-passwall2|luci-i18n-passwall2-zh-cn|sing-box|chinadns-ng|geoview|v2ray-geo|xray-core|shadowsocks-rust)=' .config || true
 
       - name: Cache compiler output
         uses: actions/cache@v4
@@ -199,6 +215,38 @@ jobs:
             ls -la bin/targets/airoha/an7581
             exit 1
           fi
+
+          # 校验最终 per-device rootfs 中必须包含 HG5585F CT 硬件驱动与 PassWall2 套件
+          apk_db="$(find build_dir/target-*/linux-airoha_an7581 -path '*/target-dir-*/*apk/db/installed' -type f | head -n 1 || true)"
+          if [ -z "$apk_db" ]; then
+            echo "Per-device rootfs apk installed DB not found!" >&2
+            find build_dir/target-*/linux-airoha_an7581 -maxdepth 3 -ls >&2 || true
+            exit 1
+          fi
+          echo "Checking installed packages in ${apk_db}..."
+          missing=""
+          for pkg in \
+            kmod-airoha-paged-bosa \
+            kmod-airoha-xpon \
+            kmod-phy-maxlinear \
+            kmod-mt7915e \
+            kmod-mt7916-firmware \
+            wpad-openssl \
+            fitblk \
+            luci-app-passwall2 \
+            sing-box \
+            chinadns-ng; do
+            if ! grep -qx "P:${pkg}" "$apk_db"; then
+              echo "MISSING required package in rootfs: ${pkg}" >&2
+              missing="${missing} ${pkg}"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "Aborting release due to missing packages:${missing}" >&2
+            exit 1
+          fi
+          echo "All required hardware drivers and PassWall2 packages verified in rootfs."
+
           cp -v "$itb" release/
           (cd release && sha256sum *.itb > sha256sums.txt)
           ls -lh release/
