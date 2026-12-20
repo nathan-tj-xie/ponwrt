@@ -1,4 +1,4 @@
-name: Build FiberHome HG5585F CT (PassWall2)
+name: Build FiberHome HG5585F CT (PassWall2 + rtp2httpd)
 
 on:
   schedule:
@@ -179,6 +179,11 @@ jobs:
           CONFIG_PACKAGE_geoview=y
           CONFIG_PACKAGE_v2ray-geoip=y
           CONFIG_PACKAGE_v2ray-geosite=y
+
+          # 内置 IPTV 组播转单播套件（rtp2httpd + LuCI 中文界面）
+          CONFIG_PACKAGE_rtp2httpd=y
+          CONFIG_PACKAGE_luci-app-rtp2httpd=y
+          CONFIG_PACKAGE_luci-i18n-rtp2httpd-zh-cn=y
           EOF
 
           ./scripts/kconfig.pl + + \
@@ -187,9 +192,9 @@ jobs:
             .config.hg5585f > .config
           make defconfig
 
-          echo "=== Verify target, device drivers & PassWall2 config ==="
+          echo "=== Verify target, device drivers, PassWall2 & rtp2httpd config ==="
           grep -E '^CONFIG_TARGET_(MULTI_PROFILE|PER_DEVICE_ROOTFS|DEVICE_airoha_an7581_DEVICE_.*)=y$' .config || true
-          grep -E '^CONFIG_PACKAGE_(kmod-airoha-paged-bosa|kmod-airoha-xpon|kmod-phy-maxlinear|kmod-mt7915e|kmod-mt7916-firmware|wpad-openssl|fitblk|luci-app-passwall2|luci-i18n-passwall2-zh-cn|sing-box|chinadns-ng|geoview|v2ray-geo|xray-core|shadowsocks-rust)=' .config || true
+          grep -E '^CONFIG_PACKAGE_(kmod-airoha-paged-bosa|kmod-airoha-xpon|kmod-phy-maxlinear|kmod-mt7915e|kmod-mt7916-firmware|wpad-openssl|fitblk|luci-app-passwall2|luci-i18n-passwall2-zh-cn|sing-box|chinadns-ng|geoview|v2ray-geo|xray-core|shadowsocks-rust|rtp2httpd|luci-app-rtp2httpd|luci-i18n-rtp2httpd-zh-cn)=' .config || true
 
       - name: Cache compiler output
         uses: actions/cache@v4
@@ -216,7 +221,7 @@ jobs:
             exit 1
           fi
 
-          # 校验最终 per-device rootfs 中必须包含 HG5585F CT 硬件驱动与 PassWall2 套件
+          # 校验最终 per-device rootfs 中必须包含 HG5585F CT 硬件驱动、PassWall2 与 rtp2httpd 套件
           apk_db="$(find build_dir/target-*/linux-airoha_an7581 -path '*/target-dir-*/*apk/db/installed' -type f | head -n 1 || true)"
           if [ -z "$apk_db" ]; then
             echo "Per-device rootfs apk installed DB not found!" >&2
@@ -235,7 +240,10 @@ jobs:
             fitblk \
             luci-app-passwall2 \
             sing-box \
-            chinadns-ng; do
+            chinadns-ng \
+            rtp2httpd \
+            luci-app-rtp2httpd \
+            luci-i18n-rtp2httpd-zh-cn; do
             if ! grep -qx "P:${pkg}" "$apk_db"; then
               echo "MISSING required package in rootfs: ${pkg}" >&2
               missing="${missing} ${pkg}"
@@ -245,7 +253,7 @@ jobs:
             echo "Aborting release due to missing packages:${missing}" >&2
             exit 1
           fi
-          echo "All required hardware drivers and PassWall2 packages verified in rootfs."
+          echo "All required hardware drivers, PassWall2 and rtp2httpd packages verified in rootfs."
 
           cp -v "$itb" release/
           (cd release && sha256sum *.itb > sha256sums.txt)
@@ -260,14 +268,14 @@ jobs:
         run: |
           set -euo pipefail
           {
-            echo "## PonWrt for FiberHome HG5585F CT (内置 PassWall2)"
+            echo "## PonWrt for FiberHome HG5585F CT (内置 PassWall2 + rtp2httpd)"
             echo ""
             echo "- **上游仓库**：\`pbs05/ponwrt\` @ [\`${SHORT_SHA}\`](https://github.com/pbs05/ponwrt/commit/${UPSTREAM_SHA})"
             echo "- **目标机型**：\`fiberhome,hg5585f-ct\` (\`airoha/an7581\`)"
-            echo "- **额外内置软件包**：\`luci-app-passwall2\`、\`luci-i18n-passwall2-zh-cn\`、\`sing-box\`、\`chinadns-ng\`、\`geoview\`、\`v2ray-geoip\`、\`v2ray-geosite\`"
+            echo "- **额外内置软件包**：\`luci-app-passwall2\`、\`luci-i18n-passwall2-zh-cn\`、\`sing-box\`、\`chinadns-ng\`、\`geoview\`、\`v2ray-geoip\`、\`v2ray-geosite\`、\`rtp2httpd\`、\`luci-app-rtp2httpd\`、\`luci-i18n-rtp2httpd-zh-cn\`"
             echo ""
             echo "### 保留配置升级方式"
-            echo "在 LuCI \`系统 -> 备份与升级 -> 刷写新的固件\` 上传本 Release 中的 \`.itb\` 文件，勾选 **保留配置** 即可；由于 PassWall2 套件已内置，升级重启后无需再手动 \`apk add\`。"
+            echo "在 LuCI \`系统 -> 备份与升级 -> 刷写新的固件\` 上传本 Release 中的 \`.itb\` 文件，勾选 **保留配置** 即可；由于 PassWall2 与 rtp2httpd 套件已内置，升级重启后无需再手动 \`apk add\`。"
             echo ""
             echo "### 上游变更记录"
             if [ -n "$PREV_SHA" ] && [ "$PREV_SHA" != "$SHORT_SHA" ]; then
@@ -288,7 +296,7 @@ jobs:
             release/sha256sums.txt \
             --repo "$GITHUB_REPOSITORY" \
             --target master \
-            --title "HG5585F CT (${SHORT_SHA}) + PassWall2" \
+            --title "HG5585F CT (${SHORT_SHA}) + PassWall2 + rtp2httpd" \
             --notes-file release/notes.md
 
       - name: Send Telegram notification
